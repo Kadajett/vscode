@@ -32,6 +32,8 @@ import { formatTokenCount, getAutoModelDescription, getModelCapabilitiesDescript
 export const COPILOT_CLI_REASONING_EFFORT_PROPERTY = 'reasoningEffort';
 const COPILOT_CLI_MODEL_MEMENTO_KEY = 'github.copilot.cli.sessionModel';
 const COPILOT_CLI_REQUEST_MAP_KEY = 'github.copilot.cli.requestMap';
+const DEFAULT_COPILOT_URL = 'https://api.githubcopilot.com';
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy'] as const;
 // Store last used Agent for a Session.
 const COPILOT_CLI_SESSION_AGENTS_MEMENTO_KEY = 'github.copilot.cli.sessionAgents';
 /**
@@ -39,6 +41,47 @@ const COPILOT_CLI_SESSION_AGENTS_MEMENTO_KEY = 'github.copilot.cli.sessionAgents
  * Left here for backward compatibility (for state stored by older versions of Chat extension).
  */
 export const COPILOT_CLI_DEFAULT_AGENT_ID = '___vscode_default___';
+
+interface ProxyAgent {
+	resolveProxyURL?(url: string): Promise<string | undefined>;
+}
+
+function loadVSCodeProxyAgent(appRoot: string): ProxyAgent | undefined {
+	for (const root of ['node_modules.asar', 'node_modules']) {
+		try {
+			const loaded = require(path.join(appRoot, root, '@vscode', 'proxy-agent')) as ProxyAgent & { default?: ProxyAgent };
+			return loaded.default ?? loaded;
+		} catch {
+			// Try the next app node_modules root.
+		}
+	}
+	return undefined;
+}
+
+export async function configureCopilotCLIProxyEnvironment(targetUrl: string, logService: ILogService, proxyAgent?: ProxyAgent): Promise<void> {
+	for (const key of PROXY_ENV_KEYS) {
+		if (process.env[key] !== undefined && !process.env[key]?.trim()) {
+			delete process.env[key];
+		}
+	}
+	if (PROXY_ENV_KEYS.some(key => process.env[key]?.trim())) {
+		return;
+	}
+	if (!proxyAgent?.resolveProxyURL) {
+		logService.warn('[CopilotCLISDK] VS Code proxy resolver is unavailable');
+		return;
+	}
+	try {
+		const proxyUrl = await proxyAgent.resolveProxyURL(targetUrl);
+		if (proxyUrl) {
+			process.env.HTTP_PROXY = proxyUrl;
+			process.env.HTTPS_PROXY = proxyUrl;
+			logService.info('[CopilotCLISDK] Resolved proxy and configured HTTP_PROXY/HTTPS_PROXY');
+		}
+	} catch (error) {
+		logService.warn(`[CopilotCLISDK] Failed to resolve proxy for ${targetUrl}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
 
 export interface CopilotCLIModelInfo {
 	readonly id: string;
@@ -563,6 +606,7 @@ export class CopilotCLISDK implements ICopilotCLISDK {
 	declare _serviceBrand: undefined;
 	private requestMap: Record<string, RequestDetails> = {};
 	private _ensureShimsPromise?: Promise<void>;
+	private _configureProxyEnvironmentPromise?: Promise<void>;
 	private _initializeLogger = new Lazy<Promise<void>>(() => this.initLogger());
 	constructor(
 		@IVSCodeExtensionContext private readonly extensionContext: IVSCodeExtensionContext,
@@ -590,6 +634,9 @@ export class CopilotCLISDK implements ICopilotCLISDK {
 		try {
 			// Ensure the node-pty and ripgrep shims exist before importing the SDK (required for CLI sessions)
 			await this._ensureShimsPromise;
+			const copilotUrl = this.configurationService.getConfig(ConfigKey.Shared.DebugOverrideProxyUrl) || DEFAULT_COPILOT_URL;
+			this._configureProxyEnvironmentPromise ??= configureCopilotCLIProxyEnvironment(copilotUrl, this.logService, loadVSCodeProxyAgent(this.envService.appRoot));
+			await this._configureProxyEnvironmentPromise;
 			// The SDK's sandbox auto-detection looks for `mxc-bin/<arch>/wxc-exec.exe` (and the
 			// Linux/macOS equivalents) under `MXC_BIN_DIR`. VS Code core ships the MXC
 			// sandbox binaries at `<appRoot>/node_modules/@microsoft/mxc-sdk/bin/<arch>/`

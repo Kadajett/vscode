@@ -5,7 +5,7 @@
 
 import type { SessionOptions } from '@github/copilot/sdk';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IAuthenticationService } from '../../../../../platform/authentication/common/authentication';
 import { ConfigKey, IConfigurationService } from '../../../../../platform/configuration/common/configurationService';
 import { IEnvService } from '../../../../../platform/env/common/envService';
@@ -14,7 +14,7 @@ import { ILogService } from '../../../../../platform/log/common/logService';
 import { DisposableStore } from '../../../../../util/vs/base/common/lifecycle';
 import { IInstantiationService } from '../../../../../util/vs/platform/instantiation/common/instantiation';
 import { createExtensionUnitTestingServices } from '../../../../test/node/services';
-import { CopilotCLISDK } from '../copilotCli';
+import { configureCopilotCLIProxyEnvironment, CopilotCLISDK } from '../copilotCli';
 
 type TokenAuthInfo = Extract<NonNullable<SessionOptions['authInfo']>, { type: 'token' }>;
 type HmacAuthInfo = Extract<NonNullable<SessionOptions['authInfo']>, { type: 'hmac' }>;
@@ -70,6 +70,64 @@ describe('CopilotCLISDK Authentication', () => {
 
 	afterEach(() => {
 		disposables.clear();
+	});
+
+	it('configures proxy environment variables from the resolved PAC proxy', async () => {
+		const originalValues = new Map(['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy'].map(key => [key, process.env[key]]));
+		try {
+			for (const key of originalValues.keys()) {
+				delete process.env[key];
+			}
+			if (process.platform !== 'win32') {
+				process.env.http_proxy = '';
+				process.env.https_proxy = '   ';
+			}
+			await configureCopilotCLIProxyEnvironment('https://api.githubcopilot.com', logService, {
+				resolveProxyURL: async () => 'http://127.0.0.1:43144',
+			});
+
+			if (process.platform !== 'win32') {
+				expect(process.env.http_proxy).toBeUndefined();
+				expect(process.env.https_proxy).toBeUndefined();
+			}
+			expect(process.env.HTTP_PROXY).toBe('http://127.0.0.1:43144');
+			expect(process.env.HTTPS_PROXY).toBe('http://127.0.0.1:43144');
+		} finally {
+			for (const [key, value] of originalValues) {
+				if (value === undefined) {
+					delete process.env[key];
+				} else {
+					process.env[key] = value;
+				}
+			}
+		}
+	});
+
+	it('preserves explicit proxy environment variables', async () => {
+		const originalHttpProxy = process.env.HTTP_PROXY;
+		const originalHttpsProxy = process.env.HTTPS_PROXY;
+		try {
+			process.env.HTTP_PROXY = 'http://explicit.proxy:8080';
+			delete process.env.HTTPS_PROXY;
+			const resolveProxyURL = vi.fn(async () => 'http://resolved.proxy:3128');
+
+			await configureCopilotCLIProxyEnvironment('https://api.githubcopilot.com', logService, { resolveProxyURL });
+
+			expect(resolveProxyURL).not.toHaveBeenCalled();
+			expect(process.env.HTTP_PROXY).toBe('http://explicit.proxy:8080');
+			expect(process.env.HTTPS_PROXY).toBeUndefined();
+		} finally {
+			if (originalHttpProxy === undefined) {
+				delete process.env.HTTP_PROXY;
+			} else {
+				process.env.HTTP_PROXY = originalHttpProxy;
+			}
+			if (originalHttpsProxy === undefined) {
+				delete process.env.HTTPS_PROXY;
+			} else {
+				process.env.HTTPS_PROXY = originalHttpsProxy;
+			}
+		}
 	});
 
 	it('should skip token validation when proxy URL is configured', async () => {
